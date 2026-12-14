@@ -38,6 +38,11 @@ type dpExec struct {
 	gatherPromptID string // prompt playing during collection (barge-in stops it)
 	gatherNum      int    // auto-submit after this many digits (0 = wait for # / match)
 	gatherGen      int    // generation, to invalidate a stale timeout timer
+
+	// agent state (set while an agent node's AI agent is attached to the leg)
+	agentNode     string
+	agentProvider string
+	agentContext  string // expanded context text for this call
 }
 
 const dpMaxSteps = 50 // guard against a cyclic/malformed graph
@@ -90,6 +95,9 @@ func (a *app) dpExecViews(tenantID string) []callView {
 		state := "dial plan"
 		if e.gathering {
 			state = "menu"
+		}
+		if e.agentNode != "" {
+			state = "AI agent"
 		}
 		e.mu.Unlock()
 		to := e.did
@@ -182,6 +190,9 @@ func (a *app) dpWalk(exec *dpExec, g DPGraph, nodeID string, step int) {
 
 	case dpTTS:
 		a.dpTTS(exec, g, node)
+
+	case dpAgentNode:
+		a.dpAgent(exec, node)
 
 	default:
 		a.log.Warn("unknown dial plan node type", "type", node.Type, "leg_id", exec.legID)

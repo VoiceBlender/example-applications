@@ -18,6 +18,13 @@ const (
 	dpAnswerNode = "answer"
 	dpGatherNode = "gather"
 	dpWaitNode   = "wait"
+	dpAgentNode  = "agent"
+)
+
+// AI agent providers for an `agent` node.
+const (
+	agentElevenLabs = "elevenlabs"
+	agentDeepgram   = "deepgram"
 )
 
 // dpPortDefault is the gather output taken when the entry matches no option
@@ -38,6 +45,7 @@ const (
 	dpPortNoMatch  = "nomatch"  // match node, condition false
 	dpPortNext     = "next"     // play/tts/answer/wait → next
 	dpPortNoAnswer = "noanswer" // ext → taken when nobody answers (timeout/offline/declined)
+	dpPortDone     = "done"     // agent → taken when the agent session ends
 )
 
 // DID match modes on a `match` node.
@@ -50,7 +58,8 @@ const (
 
 // DPNode is one node in the flow. Params holds type-specific fields (see the
 // per-type notes in the engine): match → {trunk, did_mode, did}; ext → {number};
-// reject → {reason}; forward → {number, trunk}; play → {url}; tts → {text, voice}.
+// reject → {reason}; forward → {number, trunk}; play → {url}; tts → {text, voice};
+// agent → {provider, agent_id, prompt, greeting, language, context}.
 type DPNode struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`

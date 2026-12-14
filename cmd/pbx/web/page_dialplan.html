@@ -12,6 +12,7 @@
       <button class="cc-btn" data-dp-add="forward">+ Forward</button>
       <button class="cc-btn" data-dp-add="play">+ Play</button>
       <button class="cc-btn" data-dp-add="tts">+ TTS</button>
+      <button class="cc-btn" data-dp-add="agent">+ AI agent</button>
       <button class="cc-btn" data-dp-add="reject">+ Reject</button>
       <button class="cc-btn" data-ref="dp-reload">Reload</button>
       <button class="cc-btn dp-test-btn" data-ref="dp-test-open">▶ Test call</button>
@@ -99,6 +100,17 @@
           <option value="not_found">Not found (404)</option>
         </select></div>
       <div class="field dpn-f dpn-wait"><label>Wait (seconds)</label><input type="number" data-ref="dpn-wsecs" placeholder="1"></div>
+      <div class="field dpn-f dpn-agent"><label>Provider</label>
+        <select data-ref="dpn-aprovider">
+          <option value="elevenlabs">ElevenLabs Agents</option>
+          <option value="deepgram">Deepgram Voice Agent</option>
+        </select></div>
+      <div class="field dpn-f dpn-agent dpn-agent-el"><label>ElevenLabs agent ID</label><input type="text" data-ref="dpn-aagent" placeholder="agent_xxxxxxxx"></div>
+      <div class="field dpn-f dpn-agent dpn-agent-dg"><label>System prompt (optional)</label><textarea data-ref="dpn-aprompt" rows="3" placeholder="You are a helpful virtual assistant answering phone calls for {company}."></textarea></div>
+      <div class="field dpn-f dpn-agent"><label>Greeting / first message (optional)</label><input type="text" data-ref="dpn-agreeting" placeholder="Hello! How can I help you?"></div>
+      <div class="field dpn-f dpn-agent"><label>Language (optional)</label><input type="text" data-ref="dpn-alang" placeholder="en"></div>
+      <div class="field dpn-f dpn-agent"><label>Context for the agent (optional)</label><textarea data-ref="dpn-acontext" rows="4" placeholder="The caller {from} dialled {did}. Opening hours are 9-5 Mon-Fri. Offer to transfer billing questions."></textarea>
+        <div class="config-hint">Placeholders: {from} {did} {trunk} {company}. ElevenLabs receives it as background context (and as the <code>context</code> dynamic variable); Deepgram gets it appended to the prompt. ElevenLabs overrides (greeting, language) must be allowed in the agent's security settings. When the agent ends, the call follows <b>done</b>, or hangs up.</div></div>
       <div class="dpn-none dpn-f" data-ref="dpn-none">This node has no settings.</div>
       <div class="modal-foot"><button class="btn-primary" data-ref="dpn-save">Save</button></div>
     </div>
