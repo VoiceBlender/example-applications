@@ -38,7 +38,6 @@
 //	AGENT_PROVIDER      AI agent on the operator queue: deepgram (default) or elevenlabs
 //	DEEPGRAM_API_KEY    Deepgram API key for the Deepgram agent (optional if pre-configured in VoiceBlender)
 //	ELEVENLABS_AGENT_ID ElevenLabs agent ID (required when AGENT_PROVIDER=elevenlabs)
-//	ELEVENLABS_API_KEY  ElevenLabs API key for the ElevenLabs agent (optional if pre-configured in VoiceBlender)
 //	COMPANY_NAME        Name spoken in greeting (default: Acme Corp)
 //	ANSWER_CODECS       Comma-separated codec preference order for inbound early-media and
 //	                    answer SDP, e.g. "opus,PCMA,PCMU". The first one the caller offered
