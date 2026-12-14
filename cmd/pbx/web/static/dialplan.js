@@ -18,6 +18,7 @@
     forward:{ label: 'Forward',   outs: ['noanswer'],        hasIn: true },
     play:   { label: 'Play',      outs: ['next'],            hasIn: true },
     tts:    { label: 'TTS',       outs: ['next'],            hasIn: true },
+    agent:  { label: 'AI agent',  outs: ['done'],            hasIn: true },
     reject: { label: 'Reject',    outs: [],                  hasIn: true },
   };
   function normDp(g) {
@@ -48,6 +49,7 @@
       case 'play':   return (p.url || '(no url)');
       case 'tts':    return '“' + (p.text || '') + '”';
       case 'reject': return 'hang up (' + (p.reason || 'declined') + ')';
+      case 'agent':  { const dg = p.provider === 'deepgram'; return (dg ? 'Deepgram' : 'ElevenLabs ' + (p.agent_id || '(no agent id)')) + (p.context ? ' · context' : ''); }
     }
     return '';
   }
@@ -126,7 +128,7 @@
     const cv = $('dp-canvas');
     const x = Math.round(cv.scrollLeft) + 40 + Math.floor(Math.random() * 260);
     const y = Math.round(cv.scrollTop) + 30 + Math.floor(Math.random() * 320);
-    const params = type === 'gather' ? { options: '1,2' } : {};
+    const params = type === 'gather' ? { options: '1,2' } : type === 'agent' ? { provider: 'elevenlabs' } : {};
     const n = { id: dpNewId(), type, x, y, params };
     dp.nodes.push(n); renderDialplan();
   }
@@ -150,7 +152,17 @@
     $('dpn-gnum').value = p.num_digits || ''; $('dpn-gtimeout').value = p.timeout || '';
     $('dpn-ginput').value = p.input || 'dtmf'; $('dpn-glang').value = p.language || '';
     $('dpn-wsecs').value = p.seconds || '';
+    $('dpn-aprovider').value = p.provider || 'elevenlabs'; $('dpn-aagent').value = p.agent_id || '';
+    $('dpn-aprompt').value = p.prompt || ''; $('dpn-agreeting').value = p.greeting || '';
+    $('dpn-alang').value = p.language || ''; $('dpn-acontext').value = p.context || '';
+    if (n.type === 'agent') agentProviderFields();
     $('dpn-modal').hidden = false;
+  }
+  // Shows the agent fields that apply to the chosen provider.
+  function agentProviderFields() {
+    const dg = $('dpn-aprovider').value === 'deepgram';
+    document.querySelectorAll('.dpn-agent-el').forEach(f => f.classList.toggle('hidden', dg));
+    document.querySelectorAll('.dpn-agent-dg').forEach(f => f.classList.toggle('hidden', !dg));
   }
   function closeNode() { $('dpn-modal').hidden = true; dpEditId = null; }
   function saveNode() {
@@ -168,6 +180,9 @@
                       p.input = $('dpn-ginput').value; p.language = $('dpn-glang').value.trim(); break;
       case 'wait':    p.seconds = $('dpn-wsecs').value.trim(); break;
       case 'reject':  p.reason = $('dpn-reason').value; break;
+      case 'agent':   p.provider = $('dpn-aprovider').value; p.agent_id = $('dpn-aagent').value.trim();
+                      p.prompt = $('dpn-aprompt').value.trim(); p.greeting = $('dpn-agreeting').value.trim();
+                      p.language = $('dpn-alang').value.trim(); p.context = $('dpn-acontext').value.trim(); break;
     }
     n.params = p; closeNode(); renderDialplan();
   }
@@ -342,6 +357,7 @@
     $('dp-reload').onclick = reloadDialplan;
     $('dpn-close').onclick = closeNode;
     $('dpn-save').onclick = saveNode;
+    $('dpn-aprovider').onchange = agentProviderFields;
     $('dp-canvas').addEventListener('click', () => { if (dpArm) { dpArm = null; renderDialplan(); } });
     document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeNode(); dpArm = null; } });
 

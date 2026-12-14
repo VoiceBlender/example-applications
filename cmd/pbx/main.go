@@ -31,6 +31,8 @@
 //	TTS_VOICE          IVR TTS voice (default Rachel)
 //	TTS_PROVIDER       IVR TTS provider (default elevenlabs)
 //	TTS_API_KEY        IVR TTS API key (optional if preconfigured server-side)
+//	ELEVENLABS_API_KEY API key for dial-plan ElevenLabs AI agents (optional if preconfigured server-side)
+//	DEEPGRAM_API_KEY   API key for dial-plan Deepgram AI agents; also the STT_API_KEY fallback
 //	ANSWER_CODECS      Comma-separated codec preference order for answered legs
 package main
 
@@ -69,6 +71,9 @@ type app struct {
 	sttAPIKey    string
 	sttLanguage  string
 	answerCodecs []string
+
+	elevenLabsAPIKey string // dial-plan ElevenLabs agents ("" = server-side key)
+	deepgramAPIKey   string // dial-plan Deepgram agents ("" = server-side key)
 
 	store    *redisStore
 	tenants  *tenantStore
@@ -142,19 +147,23 @@ func main() {
 	defer store.Close()
 
 	a := &app{
-		client:        voiceblender.New(voiceblender.WithBaseURL(baseURL)),
-		log:           log,
-		domain:        domain,
-		realm:         envOr("PBX_REALM", domain),
-		companyName:   envOr("COMPANY_NAME", "Acme Corp"),
-		ttsVoice:      envOr("TTS_VOICE", "Rachel"),
-		ttsProvider:   envOr("TTS_PROVIDER", "elevenlabs"),
-		ttsAPIKey:     os.Getenv("TTS_API_KEY"),
-		sttProvider:   envOr("STT_PROVIDER", "deepgram"),
-		sttAPIKey:     envOr("STT_API_KEY", os.Getenv("DEEPGRAM_API_KEY")),
-		sttLanguage:   envOr("STT_LANGUAGE", "en"),
-		answerCodecs:  splitCSV(os.Getenv("ANSWER_CODECS")),
-		store:         store,
+		client:       voiceblender.New(voiceblender.WithBaseURL(baseURL)),
+		log:          log,
+		domain:       domain,
+		realm:        envOr("PBX_REALM", domain),
+		companyName:  envOr("COMPANY_NAME", "Acme Corp"),
+		ttsVoice:     envOr("TTS_VOICE", "Rachel"),
+		ttsProvider:  envOr("TTS_PROVIDER", "elevenlabs"),
+		ttsAPIKey:    os.Getenv("TTS_API_KEY"),
+		sttProvider:  envOr("STT_PROVIDER", "deepgram"),
+		sttAPIKey:    envOr("STT_API_KEY", os.Getenv("DEEPGRAM_API_KEY")),
+		sttLanguage:  envOr("STT_LANGUAGE", "en"),
+		answerCodecs: splitCSV(os.Getenv("ANSWER_CODECS")),
+		store:        store,
+
+		elevenLabsAPIKey: os.Getenv("ELEVENLABS_API_KEY"),
+		deepgramAPIKey:   os.Getenv("DEEPGRAM_API_KEY"),
+
 		bridges:       newBridgeRegistry(),
 		forks:         newForkRegistry(),
 		sessions:      newSessionStore(store),
@@ -376,6 +385,15 @@ func (a *app) runEventLoop(ctx context.Context) {
 			go a.dpOnSTT(e.LegID, e.Text, e.IsFinal)
 		case *voiceblender.TTSErrorEvent:
 			a.log.Error("tts error", "leg_id", e.LegID, "error", e.Error)
+
+		case *voiceblender.AgentConnectedEvent:
+			go a.dpOnAgentConnected(e.LegID, e.ConversationID)
+		case *voiceblender.AgentDisconnectedEvent:
+			go a.dpOnAgentDisconnected(e.LegID)
+		case *voiceblender.AgentUserTranscriptEvent:
+			a.dpTrace(e.LegID, "", "caller: "+e.Text)
+		case *voiceblender.AgentAgentResponseEvent:
+			a.dpTrace(e.LegID, "", "agent: "+e.Text)
 
 		case *voiceblender.SIPRegistrationAttemptEvent:
 			go a.onRegistrationAttempt(e)
