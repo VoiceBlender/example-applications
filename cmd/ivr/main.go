@@ -8,7 +8,7 @@
 //	    1 → Sales queue (room: sales)
 //	    2 → Support queue (room: support)
 //	    3 → Billing queue (room: billing)
-//	    0 → Deepgram AI agent (room: operator)
+//	    0 → AI agent, Deepgram or ElevenLabs (room: operator)
 //	    9 → Repeat menu
 //	    * → Goodbye
 //	    invalid/timeout → Re-prompt (up to 3 times then goodbye)
@@ -31,10 +31,13 @@
 // Environment variables:
 //
 //	VOICEBLENDER_URL    VoiceBlender base URL (default: http://localhost:8080/v1)
-//	ELEVENLABS_API_KEY  ElevenLabs API key (optional if pre-configured in VoiceBlender)
+//	ELEVENLABS_API_KEY  ElevenLabs API key for TTS and the ElevenLabs agent (optional if pre-configured in VoiceBlender)
 //	TTS_VOICE           TTS voice name (default: Rachel)
 //	TTS_PROVIDER        TTS provider name (default: elevenlabs)
-//	DEEPGRAM_API_KEY    Deepgram API key for the AI agent (operator queue)
+//	TTS_API_KEY         TTS API key (default: ELEVENLABS_API_KEY when TTS_PROVIDER is elevenlabs)
+//	AGENT_PROVIDER      AI agent on the operator queue: deepgram (default) or elevenlabs
+//	DEEPGRAM_API_KEY    Deepgram API key for the Deepgram agent (optional if pre-configured in VoiceBlender)
+//	ELEVENLABS_AGENT_ID ElevenLabs agent ID (required when AGENT_PROVIDER=elevenlabs)
 //	COMPANY_NAME        Name spoken in greeting (default: Acme Corp)
 //	ANSWER_CODECS       Comma-separated codec preference order for inbound early-media and
 //	                    answer SDP, e.g. "opus,PCMA,PCMU". The first one the caller offered
@@ -43,6 +46,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -67,6 +71,7 @@ const (
 type call struct {
 	mu             sync.Mutex
 	legID          string
+	from           string // caller URI, passed to the ElevenLabs agent
 	state          ivrState
 	activeTTSID    string // tts_id of the currently playing prompt; "" when idle
 	attempts       int    // invalid DTMF attempts on the current menu cycle
@@ -86,8 +91,38 @@ type app struct {
 	ttsAPIKey    string
 	companyName  string
 	answerCodecs []string // codec preference order for inbound answer/early media
+	agent        agentConfig
 	calls        sync.Map // legID → *call
 }
+
+// agentConfig selects and configures the AI agent on the operator queue.
+type agentConfig struct {
+	provider          string // "deepgram" or "elevenlabs"
+	deepgramAPIKey    string
+	elevenLabsAgentID string
+	elevenLabsAPIKey  string
+}
+
+func (c agentConfig) validate() error {
+	switch c.provider {
+	case "deepgram":
+		return nil
+	case "elevenlabs":
+		if c.elevenLabsAgentID == "" {
+			return fmt.Errorf("ELEVENLABS_AGENT_ID is required when AGENT_PROVIDER=elevenlabs")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown AGENT_PROVIDER %q (want deepgram or elevenlabs)", c.provider)
+	}
+}
+
+// operatorRoom is the room the AI agent is attached to.
+const operatorRoom = "operator"
+
+// agentHangupDelay lets the agent's last words, still buffered in the room
+// when its session ends, play out before the caller is hung up.
+const agentHangupDelay = 3 * time.Second
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -99,9 +134,19 @@ func main() {
 		log:          log,
 		ttsVoice:     envOr("TTS_VOICE", "Rachel"),
 		ttsProvider:  envOr("TTS_PROVIDER", "elevenlabs"),
-		ttsAPIKey:    os.Getenv("TTS_API_KEY"),
+		ttsAPIKey:    ttsAPIKey(),
 		companyName:  envOr("COMPANY_NAME", "Acme Corp"),
 		answerCodecs: splitCSV(os.Getenv("ANSWER_CODECS")),
+		agent: agentConfig{
+			provider:          strings.ToLower(envOr("AGENT_PROVIDER", "deepgram")),
+			deepgramAPIKey:    os.Getenv("DEEPGRAM_API_KEY"),
+			elevenLabsAgentID: os.Getenv("ELEVENLABS_AGENT_ID"),
+			elevenLabsAPIKey:  os.Getenv("ELEVENLABS_API_KEY"),
+		},
+	}
+	if err := a.agent.validate(); err != nil {
+		log.Error("agent config", "error", err)
+		os.Exit(1)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -125,7 +170,7 @@ func main() {
 	}()
 
 	// Ensure the department rooms exist before any calls arrive.
-	for _, dept := range []string{"sales", "support", "billing", "operator"} {
+	for _, dept := range []string{"sales", "support", "billing", operatorRoom} {
 		_, err := a.stream.CreateRoom(ctx, voiceblender.CreateRoomRequest{ID: dept})
 		if err != nil && !isVSIConflict(err) {
 			log.Error("create room", "room", dept, "error", err)
@@ -134,7 +179,7 @@ func main() {
 		log.Info("room ready", "room", dept)
 	}
 
-	log.Info("IVR ready", "base_url", baseURL)
+	log.Info("IVR ready", "base_url", baseURL, "agent_provider", a.agent.provider)
 
 	// Drive the IVR state machine from the VSI event stream until interrupted.
 	a.runEventLoop(ctx)
@@ -188,6 +233,15 @@ func (a *app) runEventLoop(ctx context.Context) {
 
 		case *voiceblender.TTSErrorEvent:
 			a.log.Error("tts error", "leg_id", e.LegID, "tts_id", e.TTSID, "error", e.Error)
+
+		case *voiceblender.AgentConnectedEvent:
+			a.log.Info("event", "type", e.Type, "room", e.RoomID, "conversation_id", e.ConversationID)
+
+		case *voiceblender.AgentDisconnectedEvent:
+			a.log.Info("event", "type", e.Type, "room", e.RoomID)
+			if e.RoomID == operatorRoom {
+				go a.onAgentDisconnected()
+			}
 		}
 	}
 }
@@ -204,7 +258,7 @@ func (a *app) onRinging(ring *voiceblender.LegRingingEvent) {
 	legID := ring.LegID
 	codec := chooseCodec(a.answerCodecs, ring.OfferedCodecs)
 
-	c := &call{legID: legID, state: stateGreeting}
+	c := &call{legID: legID, from: ring.From, state: stateGreeting}
 	a.calls.Store(legID, c)
 
 	// Enable early media so we can play audio before answering.
@@ -426,8 +480,8 @@ func (a *app) routeToDepartment(ctx context.Context, legID, roomID, displayName 
 	a.speak(legID, "Please hold while I connect you to "+displayName+".")
 }
 
-// routeToAgent places the caller in the operator room and attaches a Deepgram
-// AI agent to handle the conversation.
+// routeToAgent places the caller in the operator room and attaches the
+// configured AI agent (Deepgram or ElevenLabs) to handle the conversation.
 func (a *app) routeToAgent(ctx context.Context, legID string) {
 	c := a.getCall(legID)
 	if c == nil {
@@ -435,19 +489,18 @@ func (a *app) routeToAgent(ctx context.Context, legID string) {
 	}
 
 	// Stop the menu prompt before joining the room so it doesn't keep
-	// playing on top of the Deepgram agent's greeting.
+	// playing on top of the agent's greeting.
 	a.stopActiveTTS(ctx, c)
 
 	c.mu.Lock()
 	c.state = stateRouted
+	from := c.from
 	c.mu.Unlock()
 
-	const roomID = "operator"
-
-	a.log.Info("cmd", "action", "add_leg_to_room", "leg_id", legID, "room", roomID)
-	resp, err := a.stream.AddLegToRoom(ctx, voiceblender.AddLegPayload{RoomID: roomID, LegID: legID})
+	a.log.Info("cmd", "action", "add_leg_to_room", "leg_id", legID, "room", operatorRoom)
+	resp, err := a.stream.AddLegToRoom(ctx, voiceblender.AddLegPayload{RoomID: operatorRoom, LegID: legID})
 	if err != nil {
-		a.log.Error("add leg to room", "leg_id", legID, "room", roomID, "error", err)
+		a.log.Error("add leg to room", "leg_id", legID, "room", operatorRoom, "error", err)
 		c.mu.Lock()
 		c.state = stateMenu
 		c.pendingMenu = true
@@ -456,18 +509,33 @@ func (a *app) routeToAgent(ctx context.Context, legID string) {
 		return
 	}
 
-	a.log.Info("caller routed to agent", "leg_id", legID, "room", roomID, "status", resp.Status)
+	a.log.Info("caller routed to agent", "leg_id", legID, "room", operatorRoom, "status", resp.Status)
 
-	// No "please hold" TTS here — the Deepgram agent's own greeting plays
-	// as soon as it attaches and any IVR-side prompt would overlap it.
+	c.mu.Lock()
+	c.roomID = operatorRoom
+	c.mu.Unlock()
 
-	// Attach a Deepgram voice agent to the room.
-	//
-	// The settings field is the full Deepgram agent configuration object
-	// (agent.listen, agent.think, agent.speak, audio, etc.).
-	// See https://developers.deepgram.com/docs/voice-agent for details.
-	//
-	// TODO: edit the Deepgram agent settings below.
+	// No "please hold" TTS here — the agent's own greeting plays as soon as
+	// it attaches and any IVR-side prompt would overlap it.
+	switch a.agent.provider {
+	case "elevenlabs":
+		err = a.attachElevenLabsAgent(ctx, legID, from)
+	default:
+		err = a.attachDeepgramAgent(ctx)
+	}
+	if err != nil {
+		a.log.Error("attach agent", "provider", a.agent.provider, "room", operatorRoom, "error", err)
+	}
+}
+
+// attachDeepgramAgent attaches a Deepgram voice agent to the operator room.
+//
+// The settings field is the full Deepgram agent configuration object
+// (agent.listen, agent.think, agent.speak, audio, etc.).
+// See https://developers.deepgram.com/docs/voice-agent for details.
+//
+// TODO: edit the Deepgram agent settings below.
+func (a *app) attachDeepgramAgent(ctx context.Context) error {
 	agentSettings := map[string]any{
 		"type": "Settings",
 		"audio": map[string]any{
@@ -480,20 +548,68 @@ func (a *app) routeToAgent(ctx context.Context, legID string) {
 			"listen":   map[string]any{"provider": map[string]any{"type": "deepgram", "version": "v2", "model": "flux-general-en"}},
 			"think": map[string]any{
 				"provider": map[string]any{"type": "google", "model": "gemini-2.5-flash"},
-				"prompt":   "You are a helpful virtual assistant speaking to callers on the phone for Acme Corp. Be warm, concise, and professional. Keep responses to 1-2 sentences.",
+				"prompt":   "You are a helpful virtual assistant speaking to callers on the phone for " + a.companyName + ". Be warm, concise, and professional. Keep responses to 1-2 sentences.",
 			},
 			"greeting": "Hello! How may I help you?",
 		},
 	}
 
-	a.log.Info("cmd", "action", "deepgram_agent_room", "room", roomID)
-	if _, err := a.stream.RoomAgentDeepgram(ctx, voiceblender.AgentDeepgramPayload{
-		ID:       roomID,
+	a.log.Info("cmd", "action", "deepgram_agent_room", "room", operatorRoom)
+	_, err := a.stream.RoomAgentDeepgram(ctx, voiceblender.AgentDeepgramPayload{
+		ID:       operatorRoom,
 		Settings: agentSettings,
-		APIKey:   os.Getenv("DEEPGRAM_API_KEY"),
-	}); err != nil {
-		a.log.Error("attach agent", "room", roomID, "error", err)
+		APIKey:   a.agent.deepgramAPIKey,
+	})
+	return err
+}
+
+// attachElevenLabsAgent attaches an ElevenLabs agent (ElevenAgents) to the
+// operator room.
+//
+// The agent itself — prompt, voice, LLM, first message, tools and audio
+// format — is configured in the ElevenLabs dashboard; VoiceBlender detects
+// the agent's audio format automatically. The values below arrive as dynamic
+// variables, usable as {{leg_id}}, {{caller}} and {{company_name}} in the
+// agent's prompt or in a server (webhook) tool's URL and body, which is how a
+// tool can act on this call through the VoiceBlender API.
+func (a *app) attachElevenLabsAgent(ctx context.Context, legID, from string) error {
+	vars := map[string]string{
+		"leg_id":       legID,
+		"company_name": a.companyName,
 	}
+	if from != "" {
+		vars["caller"] = from
+	}
+
+	a.log.Info("cmd", "action", "elevenlabs_agent_room", "room", operatorRoom, "agent_id", a.agent.elevenLabsAgentID)
+	_, err := a.stream.RoomAgentElevenlabs(ctx, voiceblender.AgentElevenLabsPayload{
+		ID:               operatorRoom,
+		AgentID:          a.agent.elevenLabsAgentID,
+		DynamicVariables: vars,
+		APIKey:           a.agent.elevenLabsAPIKey,
+	})
+	return err
+}
+
+// onAgentDisconnected hangs up the callers talking to the agent once its
+// session ends — e.g. the ElevenLabs agent ended the conversation with its
+// end_call tool — instead of leaving them in a silent room.
+func (a *app) onAgentDisconnected() {
+	time.Sleep(agentHangupDelay)
+	ctx := context.Background()
+	a.calls.Range(func(_, v any) bool {
+		c := v.(*call)
+		c.mu.Lock()
+		withAgent := c.state == stateRouted && c.roomID == operatorRoom
+		c.mu.Unlock()
+		if withAgent {
+			a.log.Info("cmd", "action", "delete_leg", "leg_id", c.legID, "reason", "agent_disconnected")
+			if _, err := a.stream.DeleteLeg(ctx, voiceblender.DeleteLegPayload{ID: c.legID}); err != nil && !isVSINotFound(err) {
+				a.log.Error("delete leg", "leg_id", c.legID, "error", err)
+			}
+		}
+		return true
+	})
 }
 
 // playMenu speaks the main menu options.
@@ -600,6 +716,18 @@ func (a *app) getCall(legID string) *call {
 		return nil
 	}
 	return v.(*call)
+}
+
+// ttsAPIKey returns TTS_API_KEY, falling back to ELEVENLABS_API_KEY for the
+// default ElevenLabs provider.
+func ttsAPIKey() string {
+	if k := os.Getenv("TTS_API_KEY"); k != "" {
+		return k
+	}
+	if strings.EqualFold(envOr("TTS_PROVIDER", "elevenlabs"), "elevenlabs") {
+		return os.Getenv("ELEVENLABS_API_KEY")
+	}
+	return ""
 }
 
 func envOr(key, def string) string {
